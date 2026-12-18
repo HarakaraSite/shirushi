@@ -2,6 +2,15 @@
 
 日本語版: [CHANGELOG.ja.md](CHANGELOG.ja.md)
 
+## 1.5.0
+
+### Changed
+
+- Reduced the search delay from 300 ms to 150 ms. Pressing Enter or clearing the field searches immediately. Search waits for IME composition to finish and ignores stale results.
+- Show bookmarks without waiting for tags or feature checks. The editor opens immediately and enables input once the latest data arrives. Saving and page changes show progress.
+- Update affected cards after edits and bulk tag changes, refreshing the list when results may change. Reuse unchanged cards, images and tag filters, and defer off-screen rendering.
+- Keep the bulk action bar at the bottom of the screen so selecting or clearing bookmarks no longer shifts the list.
+
 ## 1.4.0
 
 ### Added

@@ -1,5 +1,19 @@
 # Release checkpoints
 
+## v1.5.0 — 2026-12-18
+
+| Check | Result | Evidence |
+|---|---|---|
+| Host Firefox user acceptance | skipped by user | The user explicitly approved skipping the manual host Firefox check and proceeding with v1.5.0 only. No host check was performed; browser version and result are not applicable |
+| Pre-tag candidate | verified | `c2bcc2bf081ba8fe04eedfd0e5394ee8739f54f0` contains the UI changes, regression coverage and bilingual changelog |
+| Independent review | addressed | A separate Codex session reviewed the uncommitted UI and tests against `e08f5eb`. Fixed stale search, import and tag responses, save recovery, metadata and login races, image retries and the landscape bulk menu. Regression cases passed in both browsers |
+| Go, static analysis and JavaScript | passed | Go 1.26.4: `CGO_ENABLED=0 go test ./...`, `go vet ./...`, `scripts/run-static-analysis.sh` (staticcheck v0.7.0 and gosec 2.28.0); `node --check` for the application and new spec; `git diff --check` |
+| Firefox Playwright suite | passed after fixture correction | Playwright 1.65.1, Firefox 159.0: 31 passed initially, Chromium-only mobile snapshot skipped. Firefox's fill emitted compositionend; the corrected IME case passed separately. All 32 applicable scenarios passed |
+| Chromium Playwright suite | passed | Chromium Headless Shell 159.0.8154.6: 33 passed, including mobile and IME coverage |
+| Visual review and bulk actions | passed | Debian 13, Playwright fonts, Japanese font selection. The original list and mobile images passed unchanged. Only the upward-opening menu and fixed bar required new Firefox and Chromium baselines. Rechecked affected cases in both browsers after preserving checkbox access on menu close at 568×320 |
+| 404-check browser E2E | passed | Both browsers exercised progress, completion, image replacement and the saved timestamp with a loopback fixture and disposable database |
+| Linux and macOS amd64 and arm64 builds | passed | All four locally built binaries passed checksum verification |
+
 ## v1.4.0 — 2026-11-19
 
 | Check | Result | Evidence |

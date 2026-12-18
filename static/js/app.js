@@ -1,4 +1,4 @@
-let allTags = [];        // サーバーから取得した全タグ
+let allTags = [];        // 使用中のタグ。作成しただけのタグは含めない
 let selectedTags = [];   // モーダルフォームで選択中のタグ
 let editingId = null;    // null = 追加モード、数値 = 編集対象のID
 let activeTag = null;    // 現在選択中のフィルタータグ名（null = 絞り込みなし）
@@ -11,6 +11,11 @@ let bookmark404Polling = false; // 404チェック状態を複数のループで
 const PAGE_SIZE_STORAGE_KEY = 'shirushi-page-size';
 const ALLOWED_PAGE_SIZES = [50, 100, 200];
 let pageSize = loadSavedPageSize(); // 保存済みの表示件数。未保存・不正値なら50件です。
+let sessionVersion = 0;
+let pendingTags = null;
+let listVersion = 0;
+let renderedVersion = -1;
+let loadingURL = '';
 
 // OG画像がない・読み込み失敗時に使うSVGプレースホルダーです。
 // data URI にすることでファイル不要でインラインに埋め込めます。
@@ -32,9 +37,10 @@ document.addEventListener('DOMContentLoaded', async () => {
 // ===== 認証 =====
 
 async function checkAuth() {
+  const url = bookmarksURL(searchInput.value.trim(), activeTag, 1);
   let res;
   try {
-    res = await fetch(`/api/bookmarks?limit=${pageSize}`);
+    res = await fetch(url);
   } catch (err) {
     console.error('認証確認に失敗しました:', err);
     showLoginScreen('サーバーに接続できません');
@@ -49,19 +55,35 @@ async function checkAuth() {
   } else {
     // 認証確認に使ったレスポンスは一覧データそのものなので、
     // showMainScreen に渡して再利用します（同じAPIを2回呼ぶ無駄を省く）。
-    showMainScreen(res);
+    showMainScreen(url === bookmarksURL(searchInput.value.trim(), activeTag, 1) ? res : null);
   }
 }
 
 function showLoginScreen(message = '') {
+  sessionVersion++;
+  pendingTags = null;
+  listVersion++;
+  loadingURL = '';
+  setListStatus('');
+  cancelSearch();
+  composing = false;
+  searchQuery = '';
+  henjiSummaryAvailable = false;
+  allTags = [];
+  bookmarkMap.clear();
+  document.getElementById('bookmark-list').replaceChildren();
+  renderPagination(0, 1);
   // 検索語・タグフィルター・選択状態をリセットします。
   // ログアウト（またはセッション切れ）後に別の人がログインしたとき、
   // 前の利用状態が画面に残らないようにするためです。
   // ※この関数はログアウトと apiFetch の401検知の両方から呼ばれます。
   document.getElementById('search-input').value = '';
   activeTag = null;
+  renderTagFilterChips();
   selectedIds.clear();
-  updateBulkBar();
+  pendingWrite = null;
+  setBulkBusy(false);
+  document.documentElement.style.removeProperty('--bulk-space');
   // 開いたままのモーダルやドロップダウンも閉じます。
   closeModal();
   closeTagManager();
@@ -82,12 +104,16 @@ function showLoginScreen(message = '') {
 
 // preloadedRes：checkAuth が取得済みの一覧レスポンス（あれば再利用します）。
 async function showMainScreen(preloadedRes = null) {
+  const session = sessionVersion;
   document.getElementById('login-screen').style.display = 'none';
   document.getElementById('main-screen').style.display = 'block';
-  await loadHenjiSummaryCapability();
-  await loadTags();
-  await loadBookmarks('', null, 1, preloadedRes);
   setupTagInput();
+  searchQuery = searchInput.value.trim();
+  const initialList = loadBookmarks(searchQuery, activeTag, 1, preloadedRes);
+  loadHenjiSummaryCapability();
+  loadTags();
+  await initialList;
+  if (session !== sessionVersion) return;
   // 別タブやページ再読み込み前に開始したジョブがあれば、進捗表示を再開します。
   resumeBookmark404Check();
 }
@@ -95,17 +121,20 @@ async function showMainScreen(preloadedRes = null) {
 // Henjiが未導入なら、要約機能自体を画面に出さないための能力確認です。
 // 取得に失敗しても通常のブックマーク操作を妨げないよう、利用不可として扱います。
 async function loadHenjiSummaryCapability() {
-  const res = await apiFetch('/api/capabilities');
-  if (!res || !res.ok) {
-    henjiSummaryAvailable = false;
-    return;
-  }
-
+  const session = sessionVersion;
   try {
+    const res = await apiFetch('/api/capabilities');
+    if (!res?.ok) return;
     const capabilities = await res.json();
-    henjiSummaryAvailable = capabilities.henji_summary === true;
+    if (session !== sessionVersion || capabilities.henji_summary !== true) return;
+    henjiSummaryAvailable = true;
+    // 一覧が先に表示済みでも、カードや画像を作り直さずボタンだけ追加します。
+    for (const id of bookmarkMap.keys()) {
+      document.getElementById(`bookmark-${id}`).querySelector('.delete-btn')
+        .insertAdjacentHTML('beforebegin', summaryButton(id));
+    }
   } catch (err) {
-    henjiSummaryAvailable = false;
+    console.warn('要約機能の確認に失敗しました:', err);
   }
 }
 
@@ -113,11 +142,19 @@ document.getElementById('login-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   const password = document.getElementById('input-password').value;
   const rememberMe = document.getElementById('input-remember-me').checked;
-  const res = await fetch('/api/login', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ password, rememberMe }),
-  });
+  const button = e.currentTarget.querySelector('button[type="submit"]');
+  if (button.disabled) return;
+  button.disabled = true;
+  let res;
+  try {
+    res = await fetch('/api/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password, rememberMe }),
+    });
+  } finally {
+    button.disabled = false;
+  }
   if (res.ok) {
     document.getElementById('input-password').value = '';
     document.getElementById('login-error').style.display = 'none';
@@ -144,7 +181,9 @@ async function logout() {
 // ここでログイン画面に戻し、呼び出し元には null を返します。
 // 呼び出し側は「if (!res) return;」と書くだけで中断できます。
 async function apiFetch(url, options) {
+  const session = sessionVersion;
   const res = await fetch(url, options);
+  if (session !== sessionVersion) return null;
   if (res.status === 401) {
     showLoginScreen();
     return null;
@@ -241,8 +280,7 @@ async function monitorBookmark404Check(initialStatus = null) {
 
       if (status.status === 'completed') {
         // 現在の検索・タグ・ページを維持したまま、変更後のサムネイルを読み直します。
-        const q = document.getElementById('search-input').value.trim();
-        await loadBookmarks(q, activeTag, currentPage);
+        await refreshBookmarks();
 
         let message = `${status.checked}件を確認しました。404: ${status.not_found}件`;
         if (status.failed > 0) {
@@ -264,77 +302,132 @@ async function monitorBookmark404Check(initialStatus = null) {
 
 // ===== 検索 =====
 
-// debounce: 入力が止まって300ms後に検索します。
-// activeTag（タグフィルター）を維持したまま検索します。
+const searchInput = document.getElementById('search-input');
 let searchTimer = null;
-document.getElementById('search-input').addEventListener('input', (e) => {
+let searchQuery = ''; // IMEの未確定文字列は他の操作でも検索条件にしない
+let composing = false;
+
+function cancelSearch() {
   clearTimeout(searchTimer);
-  searchTimer = setTimeout(() => {
-    loadBookmarks(e.target.value.trim(), activeTag);
-  }, 300);
+  searchTimer = null;
+}
+
+function isIMEKey(e) {
+  return e.isComposing || e.keyCode === 229;
+}
+
+function scheduleSearch() {
+  cancelSearch();
+  searchQuery = searchInput.value.trim();
+  if (!searchQuery) {
+    loadBookmarks();
+    return;
+  }
+  // 待ち時間中に前の条件の応答が届いても描画しません。
+  if (loadingURL) {
+    listVersion++;
+    loadingURL = '';
+    setListStatus('');
+  }
+  searchTimer = setTimeout(() => loadBookmarks(), 150);
+}
+
+searchInput.addEventListener('compositionstart', () => {
+  composing = true;
+  cancelSearch();
+});
+searchInput.addEventListener('compositionend', () => {
+  composing = false;
+  scheduleSearch();
+});
+searchInput.addEventListener('input', e => {
+  if (composing || e.isComposing) cancelSearch();
+  else scheduleSearch();
+});
+searchInput.addEventListener('keydown', e => {
+  if (e.key !== 'Enter' || composing || isIMEKey(e)) return;
+  e.preventDefault();
+  const q = searchInput.value.trim();
+  if (searchTimer === null && q === searchQuery && currentPage === 1 && renderedVersion === listVersion) return;
+  searchQuery = q;
+  loadBookmarks();
 });
 
 // ===== データ取得 =====
 
 async function fetchUsedTags() {
   const res = await apiFetch('/api/tags');
-  if (!res) return null; // セッション切れ
+  if (!res) return null;
+  if (!res.ok) throw new Error(`タグAPIエラー: ${res.status}`);
   return (await res.json()) ?? [];
 }
 
 async function loadTags() {
-  const tags = await fetchUsedTags();
-  if (!tags) return null;
-  allTags = tags;
-  renderTagFilterChips();
-  return tags;
+  const request = fetchUsedTags();
+  pendingTags = request;
+  try {
+    const tags = await request;
+    if (!tags || request !== pendingTags) return null;
+    allTags = tags;
+    renderTagFilterChips();
+    if (document.getElementById('tag-dropdown').style.display === 'block') {
+      renderTagDropdown(document.getElementById('tag-input').value.trim());
+    }
+    if (!document.getElementById('bulk-tag-dropdown').hidden) {
+      renderBulkTagList(document.getElementById('bulk-tag-input').value.trim());
+    }
+    if (!document.getElementById('bulk-tag-remove-dropdown').hidden) {
+      renderBulkTagRemoveList(document.getElementById('bulk-tag-remove-input').value.trim());
+    }
+    return tags;
+  } catch (err) {
+    if (request === pendingTags) console.warn('タグ取得に失敗しました:', err);
+    return null;
+  } finally {
+    if (request === pendingTags) pendingTags = null;
+  }
 }
 
-// タグフィルターチップを描画します。
-// タグが1件もない場合はエリアごと非表示にします。
+// 同じタグの要素は再利用します。最後の紐付けが外れたときも選択解除は可能にします。
+const filterChips = new Map();
 function renderTagFilterChips() {
   const area = document.getElementById('tag-filter-area');
-  if (allTags.length === 0) {
-    area.style.display = 'none';
-    return;
+  const names = new Set();
+  if (allTags.length || activeTag) names.add('__untagged__');
+  allTags.forEach(t => names.add(t.name));
+  if (activeTag) names.add(activeTag);
+  for (const [name, chip] of filterChips) {
+    if (!names.has(name)) {
+      chip.remove();
+      filterChips.delete(name);
+    }
   }
-  area.style.display = 'flex';
-
-  // 「タグなし」チップを先頭に固定表示します。
-  // "__untagged__" はバックエンドと合わせた特殊値です。
-  const untaggedChip = `
-    <span
-      class="tag-filter-chip ${activeTag === '__untagged__' ? 'active' : ''}"
-      onclick="toggleTagFilter('__untagged__')"
-    >タグなし</span>
-  `;
-
-  // onclick にタグ名を文字列として埋め込むと、名前に ' や \ が含まれる場合に
-  // JS構文エラーになるため、ID を渡して toggleTagFilterById で名前を引きます。
-  // （bookmarkMap と同じ「ID経由で引く」方式です）
-  const tagChips = allTags.map(t => `
-    <span
-      class="tag-filter-chip ${activeTag === t.name ? 'active' : ''}"
-      onclick="toggleTagFilterById(${t.id})"
-    >${escapeHtml(t.name)}</span>
-  `).join('');
-
-  area.innerHTML = untaggedChip + tagChips;
+  let next = area.firstElementChild;
+  for (const name of names) {
+    let chip = filterChips.get(name);
+    if (!chip) {
+      chip = document.createElement('span');
+      chip.className = 'tag-filter-chip';
+      chip.textContent = name === '__untagged__' ? 'タグなし' : name;
+      chip.addEventListener('click', () => toggleTagFilter(name));
+      filterChips.set(name, chip);
+    }
+    chip.classList.toggle('active', name === activeTag);
+    if (chip !== next) area.insertBefore(chip, next);
+    next = chip.nextElementSibling;
+  }
+  area.style.display = names.size ? 'flex' : 'none';
 }
 
-// IDからタグを引いてフィルターを切り替えます（onclick用の安全な入口）。
-function toggleTagFilterById(id) {
-  const t = allTags.find(t => t.id === id);
-  if (t) toggleTagFilter(t.name);
-}
-
-// タグチップをクリックしたときの処理です。
-// 選択中のタグと同じものをクリックすると絞り込みを解除します。
 function toggleTagFilter(tagName) {
-  activeTag = (activeTag === tagName) ? null : tagName;
-  renderTagFilterChips(); // チップのアクティブ状態を更新します
-  const q = document.getElementById('search-input').value.trim();
-  loadBookmarks(q, activeTag);
+  const oldTag = activeTag;
+  activeTag = activeTag === tagName ? null : tagName;
+  filterChips.get(oldTag)?.classList.remove('active');
+  filterChips.get(activeTag)?.classList.add('active');
+  if (oldTag && (oldTag === '__untagged__' ? !allTags.length : !allTags.some(t => t.name === oldTag))) {
+    renderTagFilterChips();
+  }
+  loadBookmarks();
 }
 
 // loadSavedPageSize：前回選んだ表示件数をブラウザから復元します。
@@ -363,70 +456,76 @@ function changePageSize(value) {
     console.warn('表示件数の設定を保存できませんでした:', err);
   }
 
-  const q = document.getElementById('search-input').value.trim();
-  loadBookmarks(q, activeTag, 1);
+  loadBookmarks();
 }
 
-// q（キーワード）・tag（タグ名）・page（ページ番号）を組み合わせてブックマークを取得します。
-// 検索やタグフィルターが変わった場合は page=1 にリセットして呼び出します。
-// preloadedRes が渡された場合はAPIを呼ばず、そのレスポンスを使います（起動時の再利用）。
-async function loadBookmarks(q = '', tag = null, page = 1, preloadedRes = null) {
-  const list = document.getElementById('bookmark-list');
-  currentPage = page; // 現在ページを記録します
+function setListStatus(message, failed = false) {
+  const status = document.getElementById('list-status');
+  status.hidden = !message;
+  status.querySelector('span').textContent = message;
+  status.querySelector('button').hidden = !failed;
+  document.getElementById('bookmark-list').setAttribute('aria-busy', String(!!message && !failed));
+}
 
-  // クエリパラメータを組み立てます。
+// 更新前に開始した同条件のGETも無効化し、今の条件で読み直します。
+function refreshBookmarks(page = searchTimer === null ? currentPage : 1) {
+  loadingURL = '';
+  return loadBookmarks(searchQuery, activeTag, page);
+}
+
+function bookmarksURL(q, tag, page) {
   const params = new URLSearchParams();
   if (q)        params.set('q',    q);
   if (tag)      params.set('tag',  tag);
   if (page > 1) params.set('page', page);
   params.set('limit', pageSize);
-  const qs = params.toString();
-  const url = qs ? `/api/bookmarks?${qs}` : '/api/bookmarks';
+  return `/api/bookmarks?${params}`;
+}
 
-  const res = preloadedRes ?? await apiFetch(url);
-  if (!res) return; // セッション切れ
-  // レスポンスは { bookmarks: [...], total: N } の形式です。
-  const resp = await res.json();
-  const bookmarks = resp.bookmarks ?? [];
-  const total     = resp.total     ?? 0;
+async function loadBookmarks(q = searchQuery, tag = activeTag, page = 1, preloadedRes = null) {
+  cancelSearch();
+  const url = bookmarksURL(q, tag, page);
+  if (url === loadingURL) return;
 
-  // 削除などで総ページ数が減り、存在しないページを開いてしまった場合は
-  // 最終ページに移動し直します（例: 3ページ目を表示中にタグ削除で2ページに減った）。
-  // これがないと、データはあるのに「ブックマークはまだありません」と表示されます。
-  if (bookmarks.length === 0 && total > 0 && page > 1) {
-    return loadBookmarks(q, tag, Math.ceil(total / pageSize));
+  const version = ++listVersion;
+  loadingURL = url;
+  currentPage = page;
+  setListStatus('一覧を読み込み中…');
+  try {
+    const res = preloadedRes ?? await apiFetch(url);
+    if (!res || version !== listVersion) return;
+    if (!res.ok) throw new Error(`一覧APIエラー: ${res.status}`);
+    const { bookmarks, total = 0 } = await res.json();
+    if (version !== listVersion) return;
+
+    // 削除や絞り込みで現在ページがなくなった場合は最終ページを取り直します。
+    const last = Math.max(1, Math.ceil(total / pageSize));
+    if (page > last && total > 0) return loadBookmarks(q, tag, last);
+    currentPage = Math.min(page, last);
+    renderBookmarks(bookmarks ?? []);
+    renderPagination(total, currentPage);
+    renderedVersion = version;
+    setListStatus('');
+  } catch (err) {
+    if (version !== listVersion) return;
+    console.error('一覧取得に失敗しました:', err);
+    setListStatus('一覧の取得に失敗しました', true);
+  } finally {
+    if (version === listVersion) loadingURL = '';
   }
+}
 
-  if (bookmarks.length === 0) {
-    list.innerHTML = '<p>ブックマークはまだありません。</p>';
-    // 上下両方のページネーションを空にします。
-    document.querySelectorAll('.pagination-container').forEach(el => {
-      el.innerHTML = '';
-    });
-    // 表示が0件になったら選択もすべて解除します。
-    selectedIds.clear();
-    updateBulkBar();
-    return;
-  }
+function summaryButton(id) {
+  return `<button class="ai-summary-btn" onclick="startAISummary(${id})">AI</button>`;
+}
 
-  // 最新のブックマーク一覧で Map を更新します。
-  // これにより、編集ボタン押下時に ID だけで元データを取得できます。
-  bookmarkMap.clear();
-  bookmarks.forEach(b => bookmarkMap.set(b.id, b));
+function tagListHTML(tags) {
+  if (!tags?.length) return '';
+  return `<div class="tag-list">${tags.map(t => `<span class="tag-badge">${escapeHtml(t.name)}</span>`).join('')}</div>`;
+}
 
-  // 選択状態を「いま表示されている項目」だけに絞り込みます。
-  // 検索・フィルター・ページ移動で画面から消えた項目が選択されたまま残ると、
-  // 「見えていないものまで一括削除される」事故につながるためです。
-  for (const id of [...selectedIds]) {
-    if (!bookmarkMap.has(id)) selectedIds.delete(id);
-  }
-  updateBulkBar();
-
-  // ページネーションUIを描画します。
-  renderPagination(total, page);
-
-  list.innerHTML = bookmarks.map(b => `
-    <div class="bookmark-item" data-id="${b.id}">
+function bookmarkHTML(b) {
+  return `<div class="bookmark-item" id="bookmark-${b.id}" data-id="${b.id}">
 
       <!-- ── サムネイル（カード上部全幅）＋チェックボックス ── -->
       <div class="bookmark-thumb-wrapper">
@@ -434,7 +533,7 @@ async function loadBookmarks(q = '', tag = null, page = 1, preloadedRes = null) 
         <input
           type="checkbox"
           class="bookmark-checkbox"
-          onchange="toggleSelect(${b.id}, this.checked)"
+          onchange="toggleSelect(${b.id}, this)"
           ${selectedIds.has(b.id) ? 'checked' : ''}
         >
         <!-- サムネイルをクリックしてもURLを開けるよう a タグで包みます -->
@@ -455,24 +554,90 @@ async function loadBookmarks(q = '', tag = null, page = 1, preloadedRes = null) 
         <div class="bookmark-url">${escapeHtml(b.url)}</div>
         ${b.author  ? `<div class="author">${escapeHtml(b.author)}</div>` : ''}
         ${b.excerpt ? `<div class="excerpt">${escapeHtml(b.excerpt)}</div>` : ''}
-        ${b.tags && b.tags.length > 0 ? `
-          <div class="tag-list">
-            ${b.tags.map(t => `<span class="tag-badge">${escapeHtml(t.name)}</span>`).join('')}
-          </div>
-        ` : ''}
+        ${tagListHTML(b.tags)}
         <!-- フッター：日付（左）と保存済みbookmarkへの操作ボタン（右） -->
         <div class="bookmark-footer">
           <div class="date">${new Date(b.created_at).toLocaleDateString('ja-JP')}</div>
           <div class="bookmark-actions">
             <button class="edit-btn"   onclick="openEditModal(${b.id})">編集</button>
-            ${henjiSummaryAvailable ? `<button class="ai-summary-btn" onclick="startAISummary(${b.id})">AI</button>` : ''}
+            ${henjiSummaryAvailable ? summaryButton(b.id) : ''}
             <button class="delete-btn" onclick="deleteBookmark(${b.id})">削除</button>
           </div>
         </div>
       </div>
 
-    </div>
-  `).join('');
+    </div>`;
+}
+
+function sameTags(a, b) {
+  return a.length === b.length && a.every((t, i) => t.id === b[i].id && t.name === b[i].name);
+}
+
+// 変わった項目だけを更新し、チェックボックス・画像・フォーカスのあるボタンを残します。
+function updateCard(b) {
+  const old = bookmarkMap.get(b.id);
+  const card = document.getElementById(`bookmark-${b.id}`);
+  if (old.url !== b.url) {
+    card.querySelectorAll('a').forEach(a => a.href = safeHref(b.url));
+    card.querySelector('.bookmark-url').textContent = b.url;
+  }
+  if (old.title !== b.title || old.url !== b.url) {
+    card.querySelector('.title-link').textContent = b.title || b.url;
+  }
+  // 前回失敗して代替画像になった場合だけ、同じURLでも再試行します。
+  const image = card.querySelector('.bookmark-thumb');
+  const src = b.thumbnail_url || b.image_url || THUMB_PLACEHOLDER;
+  if (image.getAttribute('src') !== src) image.src = src;
+  if (old.author !== b.author || old.excerpt !== b.excerpt) {
+    card.querySelectorAll('.author, .excerpt').forEach(el => el.remove());
+    card.querySelector('.bookmark-url').insertAdjacentHTML('afterend',
+      (b.author ? `<div class="author">${escapeHtml(b.author)}</div>` : '') +
+      (b.excerpt ? `<div class="excerpt">${escapeHtml(b.excerpt)}</div>` : ''));
+  }
+  if (!sameTags(old.tags ?? [], b.tags ?? [])) {
+    card.querySelector('.tag-list')?.remove();
+    card.querySelector('.bookmark-footer').insertAdjacentHTML('beforebegin', tagListHTML(b.tags));
+  }
+  if (old.created_at !== b.created_at) {
+    card.querySelector('.date').textContent = new Date(b.created_at).toLocaleDateString('ja-JP');
+  }
+  bookmarkMap.set(b.id, b);
+  return card;
+}
+
+function renderBookmarks(bookmarks) {
+  const list = document.getElementById('bookmark-list');
+  const ids = new Set(bookmarks.map(b => b.id));
+  for (const id of selectedIds) {
+    if (!ids.has(id)) selectedIds.delete(id);
+  }
+  updateBulkBar();
+
+  // 新規ページはまとめて生成し、検索や再取得で残るカードはその場で更新します。
+  if (!bookmarks.some(b => bookmarkMap.has(b.id))) {
+    bookmarkMap.clear();
+    list.innerHTML = bookmarks.length ? bookmarks.map(bookmarkHTML).join('') : '<p>ブックマークはまだありません。</p>';
+    bookmarks.forEach(b => bookmarkMap.set(b.id, b));
+    return;
+  }
+  for (const id of bookmarkMap.keys()) {
+    if (!ids.has(id)) {
+      document.getElementById(`bookmark-${id}`).remove();
+      bookmarkMap.delete(id);
+    }
+  }
+  let next = list.firstElementChild;
+  for (const b of bookmarks) {
+    if (bookmarkMap.has(b.id)) {
+      const card = updateCard(b);
+      if (card !== next) list.insertBefore(card, next);
+      next = card.nextElementSibling;
+    } else {
+      if (next) next.insertAdjacentHTML('beforebegin', bookmarkHTML(b));
+      else list.insertAdjacentHTML('beforeend', bookmarkHTML(b));
+      bookmarkMap.set(b.id, b);
+    }
+  }
 }
 
 // ===== タグ管理 =====
@@ -503,12 +668,16 @@ async function renderTagManagerList(usedTagsPromise = fetchUsedTags()) {
   listEl.innerHTML = '<p style="color:#888; font-size:0.85rem;">読み込み中...</p>';
 
   // 全タグ（未使用含む）と使用中タグを並行取得します。
-  const [allRes, usedTagsList] = await Promise.all([
-    apiFetch('/api/tags?all=1'),
-    usedTagsPromise,
-  ]);
-  if (!allRes || !usedTagsList) return; // セッション切れ
-  const allTagsList = await allRes.json() ?? [];
+  let allTagsList, usedTagsList;
+  try {
+    const [allRes, used] = await Promise.all([apiFetch('/api/tags?all=1'), usedTagsPromise]);
+    if (!allRes?.ok || !used) throw new Error();
+    allTagsList = await allRes.json() ?? [];
+    usedTagsList = used;
+  } catch (err) {
+    listEl.textContent = 'タグの取得に失敗しました。もう一度開いてください。';
+    return;
+  }
 
   // 使用中タグのIDをSetに入れてO(1)で参照できるようにします。
   const usedIds = new Set(usedTagsList.map(t => t.id));
@@ -548,18 +717,14 @@ async function deleteTag(id) {
 
   // 削除したタグがアクティブフィルターだった場合は解除します。
   if (activeTag === name) activeTag = null;
-  // フィルターチップに使ったタグ一覧を管理画面でも再利用します。
-  await renderTagManagerList(loadTags());
-  const q = document.getElementById('search-input').value.trim();
-  loadBookmarks(q, activeTag, currentPage);
+  await Promise.all([renderTagManagerList(loadTags()), refreshBookmarks()]);
 }
 
 // ===== ページネーション =====
 
 // 指定ページに移動します。検索・タグフィルターの状態を維持します。
 function goToPage(page) {
-  const q = document.getElementById('search-input').value.trim();
-  loadBookmarks(q, activeTag, page);
+  loadBookmarks(searchQuery, activeTag, page);
   // ページ移動時は画面上部に戻します。
   window.scrollTo({ top: 0, behavior: 'smooth' });
 }
@@ -601,9 +766,13 @@ function getPageNumbers(current, total) {
 
 // ページネーションUIを描画します。
 // total（総件数）と currentPage から表示内容を決めます。
+let paginationKey = '';
 function renderPagination(total, page) {
-  const containers = document.querySelectorAll('.pagination-container');
   const totalPages = Math.ceil(total / pageSize);
+  const key = `${totalPages}/${page}`;
+  if (key === paginationKey) return;
+  paginationKey = key;
+  const containers = document.querySelectorAll('.pagination-container');
 
   // 1ページに収まる場合は表示しません。
   if (totalPages <= 1) {
@@ -663,55 +832,78 @@ function escapeHtml(str) {
 
 // ===== モーダル =====
 
-// 「追加モード」でモーダルを開きます。フォームを空にします。
-function openModal() {
-  editingId = null;
-  pendingImageUrl = ''; // 画像URLをリセットします
-  document.getElementById('modal-box').classList.remove('editing');
-  document.getElementById('modal-heading').textContent = 'ブックマークを追加';
-  document.getElementById('modal-submit-btn').textContent = '登録';
-  document.getElementById('bookmark-form').reset();
+let modalVersion = 0;
+let pendingWrite = null;
+const form = document.getElementById('bookmark-form');
+const submitButton = document.getElementById('modal-submit-btn');
+const cancelButton = form.querySelector('.btn-cancel');
+
+function setFormBusy(busy, message = '', { saving = false } = {}) {
+  // 詳細やタグの取得はキャンセル可。保存中は結果が確定するまで入力を保持します。
+  cancelButton.disabled = saving;
+  form.setAttribute('aria-busy', String(busy));
+  form.querySelectorAll('input, textarea, button:not(.btn-cancel)').forEach(el => el.disabled = busy);
+  if (busy) document.getElementById('tag-dropdown').style.display = 'none';
+  const status = document.getElementById('modal-status');
+  status.textContent = message;
+  status.hidden = !message;
+}
+
+function showBookmarkForm(id) {
+  modalVersion++;
+  editingId = id;
+  pendingImageUrl = '';
   selectedTags = [];
+  form.reset();
   renderSelectedTags();
+  document.getElementById('tag-dropdown').style.display = 'none';
+  document.getElementById('input-title').placeholder = 'タイトル';
+  document.getElementById('modal-box').classList.toggle('editing', id !== null);
+  document.getElementById('modal-heading').textContent = id === null ? 'ブックマークを追加' : 'ブックマークを編集';
+  submitButton.textContent = id === null ? '登録' : '更新';
   document.getElementById('modal-overlay').classList.add('open');
+  return modalVersion;
+}
+
+async function openModal() {
+  const version = showBookmarkForm(null);
+  if (pendingWrite) {
+    setFormBusy(true, '保存処理の完了を待っています…');
+    await pendingWrite;
+    if (version !== modalVersion) return;
+  }
+  setFormBusy(false);
   document.getElementById('input-url').focus();
 }
 
-// 「編集モード」でモーダルを開きます。開く直前に1件取得APIを呼ぶことで、
-// Henjiが非同期で更新したExcerptも、ページを再読み込みせずにフォームへ反映します。
+// 一覧にない最新の抜粋・タグを取得するまではフォームを送信できません。
 async function openEditModal(id) {
-  const res = await apiFetch(`/api/bookmarks/${id}`);
-  if (!res) return; // セッション切れ
-  if (!res.ok) {
-    const message = (await res.text()).trim();
-    alert(message || 'ブックマークの取得に失敗しました');
-    return;
+  const version = showBookmarkForm(id);
+  setFormBusy(true, '最新データを取得中…');
+  try {
+    if (pendingWrite) await pendingWrite;
+    if (version !== modalVersion) return;
+    const res = await apiFetch(`/api/bookmarks/${id}`);
+    if (!res || version !== modalVersion) return;
+    if (!res.ok) throw new Error(await res.text());
+    const b = await res.json();
+    if (version !== modalVersion) return;
+    if (b?.id !== id || !b.url || typeof b.excerpt !== 'string') throw new Error('取得データが不正です');
+
+    document.getElementById('input-url').value     = b.url;
+    document.getElementById('input-title').value   = b.title   ?? '';
+    document.getElementById('input-author').value  = b.author  ?? '';
+    document.getElementById('input-excerpt').value = b.excerpt ?? '';
+    selectedTags = b.tags ?? [];
+    renderSelectedTags();
+    pendingImageUrl = b.image_url ?? '';
+    setFormBusy(false);
+    document.getElementById('input-title').focus();
+  } catch (err) {
+    if (version !== modalVersion) return;
+    closeModal();
+    alert(err.message || 'ブックマークの取得に失敗しました');
   }
-  const b = await res.json();
-  // 次に同じカードを描画するまで、画面内のキャッシュも最新値へ揃えます。
-  bookmarkMap.set(b.id, b);
-
-  editingId = b.id;
-  document.getElementById('modal-box').classList.add('editing');
-  document.getElementById('modal-heading').textContent = 'ブックマークを編集';
-  document.getElementById('modal-submit-btn').textContent = '更新';
-
-  // フォームに既存の値をセットします。
-  document.getElementById('input-url').value     = b.url     ?? '';
-  document.getElementById('input-title').value   = b.title   ?? '';
-  document.getElementById('input-author').value  = b.author  ?? '';
-  document.getElementById('input-excerpt').value = b.excerpt ?? '';
-
-  // 既存のタグを選択済みにします。
-  // b.tags が null の場合（タグなし）は空配列にします。
-  selectedTags = b.tags ? b.tags.map(t => ({ id: t.id, name: t.name })) : [];
-  renderSelectedTags();
-
-  // 編集モードでは既存の image_url を引き継ぎます。
-  pendingImageUrl = b.image_url ?? '';
-
-  document.getElementById('modal-overlay').classList.add('open');
-  document.getElementById('input-title').focus();
 }
 
 // カード上の保存済みbookmarkから要約を開始します。編集フォームを経由させないため、
@@ -728,13 +920,14 @@ async function startAISummary(id) {
 
 // モーダルを閉じます。
 function closeModal() {
+  modalVersion++;
   document.getElementById('modal-overlay').classList.remove('open');
 }
 
 // オーバーレイ（背景の暗い部分）をクリックしたときだけ閉じます。
 // モーダルボックス内のクリックは伝播しますが、ここで除外します。
 function onOverlayClick(e) {
-  if (e.target === document.getElementById('modal-overlay')) {
+  if (!cancelButton.disabled && e.target === document.getElementById('modal-overlay')) {
     closeModal();
   }
 }
@@ -745,6 +938,8 @@ function onOverlayClick(e) {
 // 追加モード：タイトル・著者・抜粋・画像URLをすべて取得します。
 // 編集モード：画像URLが未設定の場合のみ取得します（既存テキストは上書きしません）。
 document.getElementById('input-url').addEventListener('blur', async () => {
+  const version = modalVersion;
+  if (submitButton.disabled || !document.getElementById('modal-overlay').classList.contains('open')) return;
   const url = document.getElementById('input-url').value.trim();
   if (!url) return;
 
@@ -757,15 +952,21 @@ document.getElementById('input-url').addEventListener('blur', async () => {
   const skipText = isEditMode || titleInput.value.trim() !== '';
 
   titleInput.placeholder = '取得中...';
-  const res = await apiFetch('/api/fetch-metadata', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ url }),
-  });
-  titleInput.placeholder = 'タイトル';
-  if (!res || !res.ok) return; // セッション切れ or 取得失敗
-
-  const meta = await res.json();
+  let meta;
+  try {
+    const res = await apiFetch('/api/fetch-metadata', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url }),
+    });
+    if (!res?.ok) return;
+    meta = await res.json();
+  } catch (err) {
+    return;
+  } finally {
+    if (version === modalVersion) titleInput.placeholder = 'タイトル';
+  }
+  if (version !== modalVersion || cancelButton.disabled || document.getElementById('input-url').value.trim() !== url) return;
 
   // テキスト系フィールドは追加モード・未入力のときだけ自動入力します。
   if (!skipText) {
@@ -782,10 +983,58 @@ document.getElementById('input-url').addEventListener('blur', async () => {
     pendingImageUrl = meta.image_url;
 });
 
-// フォーム送信：editingId の有無で POST / PUT を切り替えます。
-document.getElementById('bookmark-form').addEventListener('submit', async (e) => {
-  e.preventDefault();
+// 保存と一括操作を重ねず、再度開く編集画面にも未反映の変更を読ませません。
+function runWrite(action) {
+  if (pendingWrite) return;
+  const session = sessionVersion;
+  setBulkBusy(true);
+  pendingWrite = action().finally(() => {
+    if (session !== sessionVersion) return;
+    pendingWrite = null;
+    setBulkBusy(false);
+  });
+  return pendingWrite;
+}
 
+// 一覧はID降順。検索対象の変更・タグ条件からの離脱・別の一覧取得との競合時は
+// 件数やページ境界をサーバーで再計算し、それ以外は成功したカードだけを更新します。
+function applyChanges(version, changes, added, removed, { bulk = false } = {}) {
+  // 一括更新は最新の本文を返さないため、検索時は抜粋等の非同期変更も再評価します。
+  const reload = version !== listVersion || searchTimer !== null || (bulk && searchQuery) || changes.some(b => {
+    const old = bookmarkMap.get(b.id);
+    if (!old) return true;
+    if (searchQuery && ['title', 'url', 'excerpt', 'created_at'].some(key => old[key] !== b[key])) return true;
+    if (activeTag === '__untagged__') return b.tags?.length > 0;
+    return activeTag && !b.tags?.some(t => t.name === activeTag);
+  });
+  if (!reload) changes.forEach(updateCard);
+
+  // 他の表示中カードに残るタグは、引き続き使用中と判断できます。
+  let reloadTags = added.some(t => pendingTags || !isUsedTag(t));
+  if (removed.length) {
+    const visible = new Set();
+    for (const b of bookmarkMap.values()) b.tags?.forEach(tag => visible.add(tag.id));
+    reloadTags ||= !!pendingTags || reload || removed.some(t => !visible.has(t.id));
+  }
+  return Promise.all([reload && refreshBookmarks(), reloadTags && loadTags()]);
+}
+
+function isUsedTag(tag) {
+  return allTags.some(t => t.id === tag.id && t.name === tag.name);
+}
+
+form.addEventListener('submit', e => {
+  e.preventDefault();
+  if (submitButton.disabled || !document.getElementById('modal-overlay').classList.contains('open')) return;
+  runWrite(saveBookmark);
+});
+
+async function saveBookmark() {
+  const id = editingId;
+  const version = modalVersion;
+  const session = sessionVersion;
+  const viewVersion = renderedVersion;
+  const previous = bookmarkMap.get(id);
   const payload = {
     url:       document.getElementById('input-url').value,
     title:     document.getElementById('input-title').value,
@@ -795,41 +1044,49 @@ document.getElementById('bookmark-form').addEventListener('submit', async (e) =>
     tags:      selectedTags.map(t => ({ id: t.id })),
   };
 
-  let res;
-  if (editingId === null) {
-    // 追加モード：POST /api/bookmarks
-    res = await apiFetch('/api/bookmarks', {
-      method: 'POST',
+  setFormBusy(true, '保存中…', { saving: true });
+  submitButton.textContent = '保存中…';
+  try {
+    const res = await apiFetch(id === null ? '/api/bookmarks' : `/api/bookmarks/${id}`, {
+      method: id === null ? 'POST' : 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
-  } else {
-    // 編集モード：PUT /api/bookmarks/:id
-    res = await apiFetch(`/api/bookmarks/${editingId}`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
+    if (!res) return;
+    if (!res.ok) {
+      const message = (await res.text()).trim();
+      throw new Error(message || (id === null ? '登録に失敗しました' : '更新に失敗しました'));
+    }
+    const saved = await res.json().catch(() => null);
+    if (session !== sessionVersion) return;
+    if (version === modalVersion) closeModal();
+    if (id === null || !previous || saved?.id !== id || !saved.url) {
+      const reloadTags = id !== null || !saved || saved.tags?.some(t => pendingTags || !isUsedTag(t));
+      await Promise.all([refreshBookmarks(), reloadTags && loadTags()]);
+      return;
+    }
+    const before = previous.tags ?? [];
+    const after = saved.tags ?? [];
+    const added = after.filter(t => !before.some(tag => tag.id === t.id && tag.name === t.name));
+    const removed = before.filter(t => !after.some(tag => tag.id === t.id));
+    await applyChanges(viewVersion, [saved], added, removed);
+  } catch (err) {
+    if (version !== modalVersion) return;
+    submitButton.textContent = id === null ? '登録' : '更新';
+    setFormBusy(false);
+    alert(err.message || '保存に失敗しました');
   }
-  if (!res) return; // セッション切れ
-
-  if (res.ok) {
-    closeModal();
-    // 検索ワードとタグフィルターを維持したまま一覧を再読み込みします。
-    const q = document.getElementById('search-input').value.trim();
-    await loadBookmarks(q, activeTag, currentPage);
-    await loadTags(); // 新規タグが追加された場合にフィルターチップを更新します
-  } else {
-    // サーバーが返すエラーメッセージ（例:「このURLは既に登録されています」）を
-    // そのまま表示します。本文が空の場合は従来の汎用メッセージを使います。
-    const message = (await res.text()).trim();
-    alert(message || (editingId === null ? '登録に失敗しました' : '更新に失敗しました'));
-  }
-});
+}
 
 // ===== タグオートコンプリート =====
 
 async function findOrCreateTag(name) {
+  // 初期表示が先行しても、既存タグの照合は最新の取得結果を待ちます。
+  const session = sessionVersion;
+  while (pendingTags) {
+    await pendingTags;
+    if (session !== sessionVersion) return null;
+  }
   const lowerName = name.toLowerCase();
   const existing = allTags.find(t => t.name.toLowerCase() === lowerName);
   if (existing) return existing;
@@ -840,13 +1097,8 @@ async function findOrCreateTag(name) {
     body: JSON.stringify({ name }),
   });
   if (!res) return null;
-  if (!res.ok) {
-    alert('タグの作成に失敗しました');
-    return null;
-  }
-  const tag = await res.json();
-  allTags.push(tag);
-  return tag;
+  if (!res.ok) throw new Error('タグの作成に失敗しました');
+  return res.json();
 }
 
 function setupTagInput() {
@@ -864,7 +1116,7 @@ function setupTagInput() {
   // Enterキーでタグを確定します。
   // ドロップダウンに完全一致があれば選択、なければ新規作成します。
   input.addEventListener('keydown', async (e) => {
-    if (e.key !== 'Enter') return;
+    if (e.key !== 'Enter' || isIMEKey(e)) return;
     e.preventDefault(); // フォーム送信を阻止します
 
     const name = input.value.trim();
@@ -877,8 +1129,19 @@ function setupTagInput() {
       return;
     }
 
-    const tag = await findOrCreateTag(name);
-    if (tag) selectTag(tag.id, tag.name);
+    const version = modalVersion;
+    setFormBusy(true, 'タグを確認中…');
+    try {
+      const tag = await findOrCreateTag(name);
+      if (version === modalVersion && tag) selectTag(tag.id, tag.name);
+    } catch (err) {
+      if (version === modalVersion) alert('タグの作成に失敗しました');
+    } finally {
+      if (version === modalVersion) {
+        setFormBusy(false);
+        input.focus();
+      }
+    }
   });
 
   // モーダル外をクリックしたらドロップダウンを閉じます。
@@ -950,24 +1213,59 @@ function removeTag(id) {
 
 // チェックボックスの変化を受け取り、selectedIds（Set）を更新します。
 // Set は同じ値を重複して持たないため、選択管理に適しています。
-function toggleSelect(id, checked) {
-  if (checked) {
+function toggleSelect(id, checkbox) {
+  if (checkbox.checked) {
     selectedIds.add(id);
   } else {
     selectedIds.delete(id);
   }
   updateBulkBar();
+
+  // 初回選択と重なるときだけ、同じ位置で解除できるようバーを持ち上げます。
+  if (checkbox.checked && selectedIds.size === 1) {
+    const bar = document.getElementById('bulk-bar');
+    const rect = bar.getBoundingClientRect();
+    const box = checkbox.getBoundingClientRect();
+    if (box.bottom > rect.top && box.top < rect.bottom) {
+      bar.style.setProperty('--bulk-lift', `${rect.bottom - box.top + 8}px`);
+      window.addEventListener('scroll', resetBulkBarPosition);
+    }
+  }
 }
 
-// バッチ操作バーの表示・件数テキストを更新します。
+function resetBulkBarPosition() {
+  window.removeEventListener('scroll', resetBulkBarPosition);
+  document.getElementById('bulk-bar').style.removeProperty('--bulk-lift');
+}
+
+// 折り返しを含むバーの高さだけ末尾に余白を確保します。最後の解除で
+// ページ末尾のスクロール位置が跳ねないように、非表示時には縮めません。
+new ResizeObserver(([entry]) => {
+  const height = entry.target.offsetHeight;
+  if (height) {
+    document.documentElement.style.setProperty('--bulk-space', `calc(${height + 16}px + env(safe-area-inset-bottom))`);
+  }
+}).observe(document.getElementById('bulk-bar'));
+
+function setBulkBusy(busy) {
+  const bar = document.getElementById('bulk-bar');
+  bar.setAttribute('aria-busy', String(busy));
+  bar.querySelectorAll('button').forEach(button => button.disabled = busy);
+  updateBulkBar();
+}
+
 function updateBulkBar() {
   const bar = document.getElementById('bulk-bar');
   const count = selectedIds.size;
   if (count > 0) {
     bar.classList.add('visible');
-    document.getElementById('bulk-count').textContent = `${count}件選択中`;
+    const busy = bar.getAttribute('aria-busy') === 'true';
+    document.getElementById('bulk-count').textContent = busy ? '処理中…' : `${count}件選択中`;
   } else {
     bar.classList.remove('visible');
+    resetBulkBarPosition();
+    closeBulkTagDropdown();
+    closeBulkTagRemoveDropdown();
   }
 }
 
@@ -977,8 +1275,6 @@ function clearSelection() {
   // チェックボックスの見た目もリセットします。
   document.querySelectorAll('.bookmark-checkbox').forEach(cb => cb.checked = false);
   updateBulkBar();
-  closeBulkTagDropdown();
-  closeBulkTagRemoveDropdown();
 }
 
 // 現在表示中のブックマークをすべて選択します。
@@ -998,8 +1294,8 @@ function selectAll() {
 // 「タグを追加」ボタンでドロップダウンの表示・非表示を切り替えます。
 function toggleBulkTagDropdown() {
   const dropdown = document.getElementById('bulk-tag-dropdown');
-  if (dropdown.style.display === 'none') {
-    dropdown.style.display = 'block';
+  if (dropdown.hidden) {
+    dropdown.hidden = false;
     const input = document.getElementById('bulk-tag-input');
     input.value = '';
     renderBulkTagList(''); // 全タグを初期表示します
@@ -1039,7 +1335,7 @@ function renderBulkTagList(query) {
 }
 
 function closeBulkTagDropdown() {
-  document.getElementById('bulk-tag-dropdown').style.display = 'none';
+  document.getElementById('bulk-tag-dropdown').hidden = true;
 }
 
 // ドロップダウン内の入力欄のイベントを設定します。
@@ -1052,16 +1348,11 @@ document.addEventListener('DOMContentLoaded', () => {
     renderBulkTagList(input.value.trim());
   });
 
-  // Enter キーで確定します（新規作成 or 既存タグを選択）。
-  input.addEventListener('keydown', async (e) => {
-    if (e.key !== 'Enter') return;
+  input.addEventListener('keydown', e => {
+    if (e.key !== 'Enter' || isIMEKey(e)) return;
     e.preventDefault();
-
     const name = input.value.trim();
-    if (!name) return;
-
-    const tag = await findOrCreateTag(name);
-    if (tag) await bulkAddTag(tag.id);
+    if (name) bulkAddTag(null, name);
   });
 });
 
@@ -1069,19 +1360,19 @@ document.addEventListener('DOMContentLoaded', () => {
 
 function toggleBulkTagRemoveDropdown() {
   const dropdown = document.getElementById('bulk-tag-remove-dropdown');
-  if (dropdown.style.display === 'none') {
-    dropdown.style.display = 'block';
+  if (dropdown.hidden) {
+    dropdown.hidden = false;
     const input = document.getElementById('bulk-tag-remove-input');
     input.value = '';
     renderBulkTagRemoveList('');
     input.focus();
   } else {
-    dropdown.style.display = 'none';
+    closeBulkTagRemoveDropdown();
   }
 }
 
 function closeBulkTagRemoveDropdown() {
-  document.getElementById('bulk-tag-remove-dropdown').style.display = 'none';
+  document.getElementById('bulk-tag-remove-dropdown').hidden = true;
 }
 
 // 削除候補は「選択中のブックマークが持つタグ」だけ表示します。
@@ -1118,28 +1409,6 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 });
 
-// 選択中の全ブックマークから指定タグを一括削除します。
-async function bulkRemoveTag(tagId) {
-  closeBulkTagRemoveDropdown();
-
-  const res = await apiFetch('/api/bookmarks/bulk/tags', {
-    method: 'DELETE',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      bookmark_ids: [...selectedIds],
-      tag_ids: [tagId],
-    }),
-  });
-  if (!res) return; // セッション切れ
-
-  if (res.ok) {
-    const q = document.getElementById('search-input').value.trim();
-    await loadBookmarks(q, activeTag, currentPage);
-  } else {
-    alert('タグの一括削除に失敗しました');
-  }
-}
-
 // ドロップダウン以外をクリックしたら両方閉じます。
 document.addEventListener('click', (e) => {
   if (!e.target.closest('#bulk-tag-dropdown-wrapper')) {
@@ -1150,49 +1419,78 @@ document.addEventListener('click', (e) => {
   }
 });
 
-// 選択中の全ブックマークに指定タグを一括付与します。
-async function bulkAddTag(tagId) {
+function bulkAddTag(tagId, name) {
+  return changeBulkTag('POST', tagId, name);
+}
+
+function bulkRemoveTag(tagId) {
+  return changeBulkTag('DELETE', tagId);
+}
+
+// 作成・送信中の選択変更は次回の操作にのみ反映します。
+function changeBulkTag(method, tagId, name) {
+  const targets = [...selectedIds].map(id => bookmarkMap.get(id));
+  if (!targets.length) return;
+  const version = renderedVersion;
+  const session = sessionVersion;
+  const adding = method === 'POST';
   closeBulkTagDropdown();
+  closeBulkTagRemoveDropdown();
 
-  const res = await apiFetch('/api/bookmarks/bulk/tags', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      bookmark_ids: [...selectedIds], // Set を配列に変換して送ります
-      tag_ids: [tagId],
-    }),
+  return runWrite(async () => {
+    try {
+      const tag = name ? await findOrCreateTag(name) : allTags.find(t => t.id === tagId);
+      if (!tag || session !== sessionVersion) return;
+      const res = await apiFetch('/api/bookmarks/bulk/tags', {
+        method,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ bookmark_ids: targets.map(b => b.id), tag_ids: [tag.id] }),
+      });
+      if (!res) return;
+      if (!res.ok) throw new Error();
+
+      // 204 は全対象の成功。タグの順番は一覧APIと同じ名前順にします。
+      const changes = [];
+      for (const b of targets) {
+        const tags = b.tags ?? [];
+        if (tags.some(t => t.id === tag.id) === adding) continue;
+        const next = adding
+          ? [...tags, tag].sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)
+          : tags.filter(t => t.id !== tag.id);
+        changes.push({ ...b, tags: next });
+      }
+      await applyChanges(version, changes, adding ? [tag] : [], adding ? [] : [tag], { bulk: true });
+    } catch (err) {
+      if (session === sessionVersion) alert(adding ? 'タグの一括追加に失敗しました' : 'タグの一括削除に失敗しました');
+    }
   });
-  if (!res) return; // セッション切れ
-
-  if (res.ok) {
-    const q = document.getElementById('search-input').value.trim();
-    await loadBookmarks(q, activeTag, currentPage);
-    await loadTags(); // 新規タグが増えたときフィルターチップを更新します
-  } else {
-    alert('タグの一括追加に失敗しました');
-  }
 }
 
 // 選択中のブックマークをまとめて削除します。
-async function bulkDelete() {
-  const count = selectedIds.size;
-  if (!confirm(`選択中の ${count} 件を削除しますか？`)) return;
-
-  const res = await apiFetch('/api/bookmarks', {
-    method: 'DELETE',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ ids: [...selectedIds] }),
+function bulkDelete() {
+  const ids = [...selectedIds];
+  if (pendingWrite || !ids.length || !confirm(`選択中の ${ids.length} 件を削除しますか？`)) return;
+  const session = sessionVersion;
+  return runWrite(async () => {
+    try {
+      const res = await apiFetch('/api/bookmarks', {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids }),
+      });
+      if (!res) return;
+      if (!res.ok) throw new Error();
+      for (const id of ids) {
+        selectedIds.delete(id);
+        const checkbox = document.querySelector(`#bookmark-${id} .bookmark-checkbox`);
+        if (checkbox) checkbox.checked = false;
+      }
+      updateBulkBar();
+      await Promise.all([refreshBookmarks(), loadTags()]);
+    } catch (err) {
+      if (session === sessionVersion) alert('一括削除に失敗しました');
+    }
   });
-  if (!res) return; // セッション切れ
-
-  if (res.ok) {
-    selectedIds.clear();
-    updateBulkBar();
-    const q = document.getElementById('search-input').value.trim();
-    await loadBookmarks(q, activeTag, currentPage);
-  } else {
-    alert('一括削除に失敗しました');
-  }
 }
 
 // ===== インポート・削除 =====
@@ -1207,12 +1505,7 @@ async function importBookmarks(input) {
   if (res.ok) {
     const result = await res.json();
     alert(`インポート完了: ${result.imported}件追加、${result.skipped}件スキップ`);
-    // インポートで新しいタグが作られた場合に備えてタグ一覧も更新します。
-    // （これがないとフィルターチップに新タグが表示されません）
-    await loadTags();
-    // 検索・タグフィルターの状態は他の操作と同様に維持します。
-    const q = document.getElementById('search-input').value.trim();
-    await loadBookmarks(q, activeTag);
+    await Promise.all([loadTags(), refreshBookmarks(1)]);
   } else {
     alert('インポートに失敗しました');
   }
@@ -1224,8 +1517,7 @@ async function deleteBookmark(id) {
   const res = await apiFetch(`/api/bookmarks/${id}`, { method: 'DELETE' });
   if (!res) return; // セッション切れ
   if (res.ok) {
-    const q = document.getElementById('search-input').value.trim();
-    loadBookmarks(q, activeTag, currentPage);
+    await Promise.all([refreshBookmarks(), loadTags()]);
   } else {
     alert('削除に失敗しました');
   }

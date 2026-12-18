@@ -395,6 +395,25 @@ button:focus-visible,
   margin: 0;
 }
 
+#list-status {
+  position: fixed;
+  top: 8px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 50;
+  padding: 6px 12px;
+  background: var(--s-surface);
+  box-shadow: 0 2px 12px rgba(0,0,0,0.4);
+  border-radius: var(--s-radius);
+  pointer-events: none;
+}
+
+#list-status button {
+  margin: 0;
+  padding: 2px 8px;
+  pointer-events: auto;
+}
+
 /* ===== モーダル ===== */
 #modal-overlay {
   display: none;
@@ -615,6 +634,9 @@ button:focus-visible,
 .bookmark-thumb-wrapper {
   position: relative;
   width: 100%;
+  /* 高さの決まった領域だけ画面外の描画を省き、カードの可変長部分は実寸を保つ */
+  content-visibility: auto;
+  contain-intrinsic-block-size: 160px;
 }
 
 /* サムネイル画像（カード上部全幅） */
@@ -719,8 +741,22 @@ button:focus-visible,
 }
 
 /* ===== バッチ操作バー ===== */
+html:has(#bulk-bar.visible) {
+  scroll-padding-bottom: var(--bulk-space, 0px);
+}
+
+#main-screen {
+  padding-bottom: var(--bulk-space, 0px);
+}
+
 #bulk-bar {
   display: none;
+  position: fixed;
+  z-index: 40;
+  --bulk-bottom: max(8px, env(safe-area-inset-bottom));
+  bottom: calc(var(--bulk-bottom) + var(--bulk-lift, 0px));
+  left: 16px;
+  right: 16px;
   align-items: center;
   flex-wrap: wrap;
   gap: 12px;
@@ -728,7 +764,6 @@ button:focus-visible,
   color: #fff;
   padding: 10px 16px;
   border-radius: 8px;
-  margin-bottom: 12px;
   font-size: 0.9rem;
 }
 
@@ -736,7 +771,13 @@ button:focus-visible,
   display: flex;
 }
 
+/* メニューを開いている間だけ下端に戻し、低い画面でも候補の高さを確保します。 */
+#bulk-bar:has(#bulk-tag-dropdown:not([hidden]), #bulk-tag-remove-dropdown:not([hidden])) {
+  bottom: var(--bulk-bottom);
+}
+
 #bulk-bar button {
+  margin-bottom: 0;
   background: rgba(255,255,255,0.15);
   color: #fff;
   border: 1px solid rgba(255,255,255,0.3);
@@ -793,17 +834,29 @@ button:focus-visible,
 
   #bulk-bar {
     align-items: stretch;
-    gap: 8px;
+    gap: 6px;
+    left: 8px;
+    right: 8px;
+    padding: 8px;
   }
 
   #bulk-count {
     width: 100%;
   }
 
-  #bulk-bar button,
+  #bulk-bar button {
+    flex: 1 1 auto;
+    padding: 4px 6px;
+  }
+
   #bulk-tag-dropdown-wrapper,
   #bulk-tag-remove-dropdown-wrapper {
-    flex: 1 1 calc(50% - 8px);
+    flex: 1 1 calc(50% - 3px);
+  }
+
+  #bulk-tag-remove-dropdown-wrapper #bulk-tag-remove-dropdown {
+    right: 0;
+    left: auto;
   }
 
   #bulk-tag-btn,
@@ -824,12 +877,13 @@ button:focus-visible,
 #bulk-tag-dropdown,
 #bulk-tag-remove-dropdown {
   position: absolute;
-  top: calc(100% + 6px);
+  bottom: calc(100% + 6px);
   left: 0;
   background: var(--s-surface);
   border: 1px solid var(--s-border-hover);
   border-radius: 6px;
-  min-width: 200px;
+  width: min(220px, 100vw - 32px);
+  overflow-wrap: anywhere;
   z-index: 300;
   box-shadow: 0 4px 12px rgba(0,0,0,0.4);
   color: var(--s-text);
@@ -850,7 +904,7 @@ button:focus-visible,
 
 /* 候補リスト部分だけスクロール */
 .bulk-tag-list {
-  max-height: 180px;
+  max-height: min(180px, 100dvh - var(--bulk-space, 0px) - 80px);
   overflow-y: auto;
 }
 

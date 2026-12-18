@@ -72,6 +72,11 @@
     <!-- タグフィルターチップ（タグがあるときだけ表示） -->
     <div id="tag-filter-area" style="display:none;"></div>
 
+    <div id="list-status" role="status" hidden>
+      <span></span>
+      <button type="button" onclick="refreshBookmarks()" hidden>再試行</button>
+    </div>
+
     <!-- バッチ操作バー（1件以上選択したときだけ表示） -->
     <div id="bulk-bar">
       <span id="bulk-count">0件選択中</span>
@@ -80,7 +85,7 @@
       <div id="bulk-tag-dropdown-wrapper">
         <button type="button" id="bulk-tag-btn" onclick="toggleBulkTagDropdown()">＋ タグを追加</button>
         <!-- タグ追加ドロップダウン -->
-        <div id="bulk-tag-dropdown" style="display:none;">
+        <div id="bulk-tag-dropdown" hidden>
           <input type="text" class="bulk-tag-search-input" id="bulk-tag-input"
             placeholder="タグ名を入力… Enter で作成" autocomplete="off">
           <div class="bulk-tag-list" id="bulk-tag-list"></div>
@@ -90,7 +95,7 @@
       <!-- タグ削除ボタン＋ドロップダウン -->
       <div id="bulk-tag-remove-dropdown-wrapper" style="position:relative;">
         <button type="button" id="bulk-tag-remove-btn" onclick="toggleBulkTagRemoveDropdown()">－ タグを削除</button>
-        <div id="bulk-tag-remove-dropdown" style="display:none;">
+        <div id="bulk-tag-remove-dropdown" hidden>
           <input type="text" class="bulk-tag-search-input" id="bulk-tag-remove-input"
             placeholder="タグ名で絞り込み…" autocomplete="off">
           <div class="bulk-tag-list" id="bulk-tag-remove-list"></div>
@@ -121,6 +126,7 @@
     <div id="modal-box">
       <!-- モードに応じてタイトルが変わる -->
       <h2 id="modal-heading">ブックマークを追加</h2>
+      <div id="modal-status" role="status" hidden></div>
 
       <form id="bookmark-form" style="display:contents;">
         <input type="url" id="input-url" placeholder="URL（必須）" required>
